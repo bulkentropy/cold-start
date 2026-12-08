@@ -2749,7 +2749,7 @@ def serve_mumbai(force=False):
 # the Branch copies in Snowflake. Own cache: Branch is a different source from the
 # bookings, and this page must not slow /mumbai.json.
 # ----------------------------------------------------------------------------
-MUMBAI_QR_START = "2026-11-18"           # first Mumbai sticker scan
+MUMBAI_QR_START = "2026-12-08"           # A-zone offline launch; the page shows this day on
 MUMBAI_OFFLINE_A_START = "2026-12-08"    # A-zone flyer + sticker deployment began
 MUMBAI_QR_TTL_S = 30 * 60
 MUMBAI_QR_LABELS = {

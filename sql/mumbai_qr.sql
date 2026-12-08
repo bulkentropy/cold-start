@@ -34,11 +34,14 @@ ev AS (   -- custom events: TIMESTAMP_ISO is IST text (+05:30), so its first 10 
   FROM PROD_DB.BRANCH_EO_CUSTOM_EVENTS.BRANCH_EO_CUSTOM_EVENTS
   WHERE TIMESTAMP_ISO >= '{START_DATE}' AND LAST_ATTRIBUTED_TOUCH_DATA_TILDE_CHANNEL = 'OfflineMarketing'
     AND LAST_ATTRIBUTED_TOUCH_DATA_TILDE_CAMPAIGN ILIKE '%mum%' GROUP BY 1, 2),
-fresh AS (SELECT MAX(TIMESTAMP_ISO) latest_click FROM PROD_DB.BRANCH_API.EO_CLICK WHERE TIMESTAMP_ISO >= '{START_DATE}'),
-days AS (SELECT qr, d FROM clk UNION SELECT qr, d FROM ins UNION SELECT qr, d FROM rei UNION SELECT qr, d FROM opn UNION SELECT qr, d FROM ev)
+fresh AS (SELECT MAX(TIMESTAMP_ISO) latest_click FROM PROD_DB.BRANCH_API.EO_CLICK   -- any campaign, last 3 days: how far Branch has landed
+  WHERE TIMESTAMP_ISO >= TO_CHAR(DATEADD(day, -3, CURRENT_DATE()), 'YYYY-MM-DD')),
+days AS (SELECT qr, d FROM clk UNION SELECT qr, d FROM ins UNION SELECT qr, d FROM rei UNION SELECT qr, d FROM opn UNION SELECT qr, d FROM ev),
+f AS (
 SELECT days.qr, days.d AS ist_date, COALESCE(scans,0) scans, COALESCE(app_installs,0) app_installs, COALESCE(reinstalls,0) reinstalls,
   COALESCE(app_opens,0) app_opens, COALESCE(checked,0) checked, COALESCE(check_passed,0) check_passed,
-  COALESCE(booking_fee_paid,0) booking_fee_paid, COALESCE(bookings_confirmed,0) bookings_confirmed,
-  (SELECT latest_click FROM fresh) latest_click
-FROM days LEFT JOIN clk USING (qr, d) LEFT JOIN ins USING (qr, d) LEFT JOIN rei USING (qr, d) LEFT JOIN opn USING (qr, d) LEFT JOIN ev USING (qr, d)
-ORDER BY 1, 2
+  COALESCE(booking_fee_paid,0) booking_fee_paid, COALESCE(bookings_confirmed,0) bookings_confirmed
+FROM days LEFT JOIN clk USING (qr, d) LEFT JOIN ins USING (qr, d) LEFT JOIN rei USING (qr, d) LEFT JOIN opn USING (qr, d) LEFT JOIN ev USING (qr, d))
+-- fresh drives the join so the freshness stamp comes back even on a day with no QR activity
+SELECT f.*, fresh.latest_click FROM fresh LEFT JOIN f ON TRUE
+ORDER BY f.qr, f.ist_date
