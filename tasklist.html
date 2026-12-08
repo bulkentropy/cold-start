@@ -117,6 +117,16 @@ tr.stale td{opacity:.6}
 .sc-note{font-size:12px;color:var(--muted);margin-top:12px;line-height:1.6}
 .sec-label{margin:4px 0 10px}
 
+/* rate card */
+.rc summary{cursor:pointer;list-style:none;display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
+.rc summary::-webkit-details-marker{display:none}
+.rc summary .label::before{content:"▸ ";color:var(--accent)}
+.rc[open] summary .label::before{content:"▾ "}
+.rc-links{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 12px}
+.rc-links a{text-decoration:none}
+.rc iframe{width:100%;height:80vh;border:1px solid var(--n300);border-radius:12px;background:#fff}
+@media (max-width:720px){.rc iframe{display:none}}
+
 /* phone: rows become cards */
 @media (max-width:720px){
   body{padding:16px 16px 40px}
@@ -150,6 +160,17 @@ tr.stale td{opacity:.6}
   <div id="err" class="err" hidden></div>
 </section>
 
+<details class="card rc" id="ratecard">
+  <summary><span class="label">Rate card · रेट कार्ड</span>
+    <span class="sub">Wiom CSP rate card, effective 17 Jun 2026. The same for every CSP. Use it when you discuss payouts and deductions with a CSP.</span></summary>
+  <div class="rc-links">
+    <a class="btn ghost" href="/tasklist/ratecard.pdf#page=1" target="_blank" rel="noopener">Open English (pages 1–3)</a>
+    <a class="btn ghost" href="/tasklist/ratecard.pdf#page=4" target="_blank" rel="noopener">हिंदी में खोलें (पेज 4–6)</a>
+  </div>
+  <iframe id="rcframe" title="Wiom CSP rate card" loading="lazy"></iframe>
+  <p class="legend">Covers installation and monthly payouts, quality bonus (optical power × speed), Netbox recovery, Netbox carry fee, Netbox loss and damage deductions, and the fundamental-principles deduction. All amounts include taxes.</p>
+</details>
+
 <div id="out" hidden>
   <section class="card" id="score" aria-label="App scorecard"></section>
   <div class="label sec-label">Pending tasks</div>
@@ -175,6 +196,10 @@ tr.stale td{opacity:.6}
 </div>
 
 <script>
+document.getElementById("ratecard").addEventListener("toggle", e => {
+  const f = document.getElementById("rcframe");
+  if (e.target.open && !f.src) f.src = "/tasklist/ratecard.pdf#view=FitH";
+});
 const TYPES = {
   install: {label: "Install", c: "var(--install)"},
   service: {label: "Service", c: "var(--service)"},
@@ -276,7 +301,7 @@ function choose(c) {
 }
 
 /* ---------- pull ---------- */
-async function pull() {
+async function pull(force) {
   if (!csp || busy) return;
   busy = true; $("refresh").disabled = true; $("refresh").textContent = "Pulling…";
   hideErr();
@@ -285,7 +310,7 @@ async function pull() {
   const tick = () => { st0.innerHTML = `<span class="spin" aria-hidden="true"></span><span>Pulling <b>${esc(csp.name)}</b>'s scorecard and tasks… ${Math.round((Date.now() - t0) / 1000)}s</span>`; };
   tick(); const timer = setInterval(tick, 1000);
   try {
-    const r = await fetch("/tasklist/tasks.json?csp=" + encodeURIComponent(want));
+    const r = await fetch("/tasklist/tasks.json?csp=" + encodeURIComponent(want) + (force === true ? "&force=1" : ""));
     if (r.status === 401) return location.reload();
     const j = await r.json();
     if (j.error) throw new Error(j.error);
@@ -300,7 +325,10 @@ async function pull() {
     clearInterval(timer);
     const nLive = data.rows.filter(t => !t.stale).length, last = (data.metrics || []).slice(-1)[0];
     st0.className = "pstat done flash";
-    st0.innerHTML = `<span class="tick" aria-hidden="true">✓</span><span><b>Pull complete</b> at ${esc(fmtDate(data.now))} IST in ${Math.max(1, Math.round((data.now - t0) / 1000))}s · `
+    const pulledAt = Date.parse(data.asof), cached = data.now - pulledAt > 30 * 1000;
+    st0.innerHTML = `<span class="tick" aria-hidden="true">✓</span><span>`
+      + (cached ? `<b>Showing the pull from ${esc(fmtDate(pulledAt))} IST</b> (less than 10 min old). Press Refresh for a fresh pull · `
+                : `<b>Pull complete</b> at ${esc(fmtDate(data.now))} IST in ${Math.max(1, Math.round((data.now - t0) / 1000))}s · `)
       + `${nLive} pending task${nLive === 1 ? "" : "s"}` + (last ? ` · scorecard of ${esc(fmtDay(last.day))}` : " · no scorecard yet")
       + (data.synced ? `<br><span class="sub2">Task data as of ${esc(fmtDate(ist(data.synced)))} IST. The warehouse copy runs a few minutes behind the app.</span>` : "")
       + `</span>`;
@@ -405,7 +433,7 @@ $("score").addEventListener("mousemove", e => {
   tip.style.top = (sb.top - cb.top - 4) + "px";
 });
 $("score").addEventListener("mouseleave", () => document.querySelectorAll("#score .tip").forEach(t => t.style.display = "none"));
-$("refresh").addEventListener("click", pull);
+$("refresh").addEventListener("click", () => pull(true));
 function showErr(m) { $("err").textContent = m; $("err").hidden = false; }
 function hideErr() { $("err").hidden = true; }
 

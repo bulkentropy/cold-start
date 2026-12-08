@@ -513,7 +513,53 @@ svg text{font-family:inherit}
     <button data-p="all" onclick="location.href='/mumbai'">All bookings &amp; calling queue</button>
     <button data-p="plan" onclick="location.href='/mumbai/zones'">A vs non-A zones · from 24 Nov</button>
     <button data-p="installs" onclick="location.href='/mumbai/installs'">Installs · today &amp; yesterday</button>
+    <button data-p="qr" onclick="location.href='/mumbai/qr'">Offline QRs · day by day</button>
     <button data-p="focus" onclick="location.href='/mumbai/focus'" style="opacity:.7">Archive · Focus zones G14 &amp; G8</button>
+  </div>
+</div>
+
+<div id="pane-mumqr" style="display:none">
+  <div class="card section">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap">
+      <div>
+        <div class="label">Mumbai restart · offline marketing</div>
+        <h2 style="margin-top:4px">What each flyer and sticker QR brings in, day by day</h2>
+        <div class="sub" style="margin-top:8px;max-width:900px">
+          Each Mumbai QR is a Branch link. A day's row shows what happened that day (IST) on people whose last
+          tap was that QR: scans, app installs, app opens, serviceability checks, checks passed, booking fees paid
+          and bookings confirmed. A-zone flyers and stickers went out from <b id="mq-a-start"></b>.
+          A new QR shows up here by itself if its Branch campaign is on the OfflineMarketing channel and its
+          name contains "mum".
+        </div>
+      </div>
+      <div class="hdr-right" style="align-items:flex-start">
+        <span class="asof" id="mq-asof">loading…</span>
+        <button class="btn" id="mq-refbtn" onclick="loadMumQr(true)" style="padding:8px 20px;font-size:13px">Refresh</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card section">
+    <div class="chart-head" style="flex-wrap:wrap;gap:12px">
+      <div><div class="label">QR</div><h2 id="mq-title">All Mumbai QRs</h2></div>
+      <div class="toggle" id="mq-qr"></div>
+    </div>
+  </div>
+
+  <div class="strip section" id="mq-tiles"></div>
+
+  <div class="card section">
+    <div class="label">Day by day</div>
+    <div class="tablewrap" style="margin-top:12px"><table class="board" id="mq-days" style="min-width:900px"></table></div>
+    <div class="foot">Scans, installs, reinstalls and opens are Branch event counts. Checked, serviceable, fee paid
+      and confirmed are distinct app users that day. A person counts on the day the event happened, so a scan on one
+      day and a booking on the next shows on two rows. Branch reaches the warehouse with a lag: the latest day can be
+      partial until the "data through" time passes its end.</div>
+  </div>
+
+  <div class="card section">
+    <div class="label">By QR · whole period</div>
+    <div class="tablewrap" style="margin-top:12px"><table class="board" id="mq-byqr" style="min-width:900px"></table></div>
   </div>
 </div>
 
@@ -1258,18 +1304,20 @@ function bootStandalone(){
   $('asof').style.display='none'; $('refbtn').style.display='none';
   $('inits').style.display='none'; document.querySelector('.tabs').style.display='none';
   const nsm=$('nsm'); if(nsm) nsm.style.display='none';
-  document.title=MUM_PAGE==='focus'?'Mumbai restart — focus zones (archived)':MUM_PAGE==='plan'?'Mumbai restart — A vs non-A zones':MUM_PAGE==='installs'?'Mumbai restart — recent installs':'Mumbai restart — bookings & CSP calls';
+  document.title=MUM_PAGE==='focus'?'Mumbai restart — focus zones (archived)':MUM_PAGE==='plan'?'Mumbai restart — A vs non-A zones':MUM_PAGE==='installs'?'Mumbai restart — recent installs':MUM_PAGE==='qr'?'Mumbai restart — offline QRs':'Mumbai restart — bookings & CSP calls';
   if(MUM_PAGE==='focus') document.querySelector('header h1').textContent='Focus zones · G14 & G8 (archived)';
   if(MUM_PAGE==='plan') document.querySelector('header h1').textContent='A vs non-A zones · from 24 Nov';
   if(MUM_PAGE==='installs') document.querySelector('header h1').textContent='Installs · today & yesterday';
+  if(MUM_PAGE==='qr') document.querySelector('header h1').textContent='Offline QRs · day by day';
   TABS.forEach(x=>$('pane-'+x).style.display='none'); METRICS.forEach(m=>$('pane-'+m).style.display='none');
   $('pane-sehat').style.display='none';
   $('mum-nav').style.display='';
   document.querySelectorAll('#mum-nav button').forEach(b=>b.classList.toggle('on',b.dataset.p===MUM_PAGE));
-  INIT='mumbai'; $({focus:'pane-mumfocus',plan:'pane-mumplan',installs:'pane-muminst'}[MUM_PAGE]||'pane-mumbai').style.display='';
+  INIT='mumbai'; $({focus:'pane-mumfocus',plan:'pane-mumplan',installs:'pane-muminst',qr:'pane-mumqr'}[MUM_PAGE]||'pane-mumbai').style.display='';
   // Who is calling: the signed-in @wiom.in email, fetched up front so the call form
   // never falls back to the name prompt (that is where 'anonymous' came from).
   fetch('/api/me').then(r=>r.json()).then(j=>{ME=j.email||'';}).catch(()=>{ME='';});
+  if(MUM_PAGE==='qr'){ loadMumQr(); return; }
   loadMumbai();
 }
 
@@ -1724,10 +1772,10 @@ let MUM=null, MUM_VIEW='convert', MUM_REQ=null, MUM_MONTH='';   // Mumbai restar
    initiative renders — no selector, no tabs, no NSM strip, and the main payload is
    never fetched. It is deliberately absent from the dashboard's initiative row. */
 const MUM_PATH=location.pathname.replace(/\/$/,'');
-const STANDALONE=['/mumbai','/mumbai/zones','/mumbai/focus','/mumbai/installs'].includes(MUM_PATH)?'mumbai':null;
+const STANDALONE=['/mumbai','/mumbai/zones','/mumbai/focus','/mumbai/installs','/mumbai/qr'].includes(MUM_PATH)?'mumbai':null;
 // /mumbai/focus = the focus-zones page, /mumbai/installs = today's and yesterday's installs
-const MUM_PAGE=MUM_PATH==='/mumbai/focus'?'focus':MUM_PATH==='/mumbai/zones'?'plan':MUM_PATH==='/mumbai/installs'?'installs':'all';
-let MI_DAY='';
+const MUM_PAGE=MUM_PATH==='/mumbai/focus'?'focus':MUM_PATH==='/mumbai/zones'?'plan':MUM_PATH==='/mumbai/installs'?'installs':MUM_PATH==='/mumbai/qr'?'qr':'all';
+let MI_DAY='', MQ=null, MQ_QR='';
 async function setPayoutMonth(m){
   PMONTH=m;
   document.querySelectorAll('#payout-month button').forEach(b=>b.classList.toggle('on',b.dataset.m===m));
@@ -3303,7 +3351,7 @@ function chartCard(s,m,meta){
 }
 
 if(!STANDALONE){ load(false); setInterval(()=>load(false),30*60*1000); }
-else { setInterval(()=>loadMumbai(false),10*60*1000); }
+else { setInterval(()=>MUM_PAGE==='qr'?loadMumQr(false):loadMumbai(false),10*60*1000); }
 /* ============================ MUMBAI RESTART ============================
    Bookings tracker + CSP calling queue. Data is its own endpoint (/mumbai, 10-min
    server cache) so it never rides in the 30-minute dashboard payload; call logs
@@ -3619,6 +3667,58 @@ async function renderMumLog(){
     <span class="when">· ${esc(dstr(l.called_at))} · ${esc(l.called_by||'')} · CSP ${esc(l.csp_name||l.csp_id||'?')} · ${esc((MUM_STAGE[l.stage_at_call]||[l.stage_at_call||''])[0])}</span><br>
     <b>${esc(MUM_OUT_LABEL[l.outcome]||l.outcome)}</b>${l.next_step?' → '+esc(l.next_step):''}${l.follow_up_on?' (by '+esc(dstr(l.follow_up_on))+')':''}${l.notes?`<div class="mum-notes" onclick="mumMore(this)">${esc(l.notes)}</div>${l.notes.length>120?`<span class="mum-more" onclick="mumMore(this.previousSibling)">more ⌄</span>`:''}`:''}</div>`).join('')
     ||'<div class="act-item sub">no calls logged yet — use “log call” on any row above</div>';
+}
+/* Offline QRs (/mumbai/qr): Branch funnel per QR per IST day, from /mumbai/qr.json. */
+const MQ_COLS=[['scans','Scans'],['app_installs','App installs'],['reinstalls','Reinstalls'],['app_opens','App opens'],
+  ['checked','Checked serviceability'],['check_passed','Serviceable'],['booking_fee_paid','Booking fee paid'],['bookings_confirmed','Booking confirmed']];
+async function loadMumQr(force){
+  const btn=$('mq-refbtn'); if(btn)btn.disabled=true;
+  try{
+    const r=await fetch('/mumbai/qr.json'+(force?'?force=1':''));
+    if(r.status===401){location.href='/login';return;}
+    MQ=await r.json();
+    if(MQ.error){$('mq-asof').textContent=MQ.error;return;}
+    renderMumQr();
+  }catch(e){ $('mq-asof').textContent='could not load — '+e; }
+  finally{ if(btn)btn.disabled=false; }
+}
+function mqPick(q){ MQ_QR=q; renderMumQr(); }
+function mqSum(rows){ const t={}; MQ_COLS.forEach(([k])=>t[k]=rows.reduce((s,r)=>s+(r[k]||0),0)); return t; }
+function renderMumQr(){
+  const lab=Object.fromEntries(MQ.qrs.map(q=>[q.qr,q.label]));
+  $('mq-a-start').textContent=mumDay(MQ.a_start);
+  $('mq-asof').textContent='Branch data through '+(MQ.data_through||'?').replace('T',' ').slice(0,16)+' IST · refreshes every '+MQ.ttl_min+' min';
+  $('mq-qr').innerHTML=[['','All QRs'],...MQ.qrs.map(q=>[q.qr,q.label])]
+    .map(([q,l])=>`<button class="${q===MQ_QR?'on':''}" onclick="mqPick('${esc(q)}')">${esc(l)}</button>`).join('');
+  $('mq-title').textContent=MQ_QR?lab[MQ_QR]:'All Mumbai QRs';
+  const rows=MQ.rows.filter(r=>!MQ_QR||r.qr===MQ_QR), tot=mqSum(rows);
+  const pc=(n,d)=>d?Math.round(100*n/d)+'%':'–';
+  $('mq-tiles').innerHTML=
+    ptile(fmt(tot.scans),'Scans','since '+mumDay(MQ.start))+
+    ptile(fmt(tot.app_installs+tot.reinstalls),'App installs',`${fmt(tot.app_installs)} new + ${fmt(tot.reinstalls)} re · ${pc(tot.app_installs+tot.reinstalls,tot.scans)} of scans`)+
+    ptile(fmt(tot.checked),'Checked serviceability','people')+
+    ptile(fmt(tot.check_passed),'Serviceable',pc(tot.check_passed,tot.checked)+' of checks')+
+    ptile(fmt(tot.booking_fee_paid),'Booking fee paid','people','var(--accent)')+
+    ptile(fmt(tot.bookings_confirmed),'Bookings confirmed',pc(tot.bookings_confirmed,tot.scans)+' of scans','var(--green)');
+  // every day from the start to today, newest first, so quiet days show as zeros
+  const byDay={}; rows.forEach(r=>{(byDay[r.day]=byDay[r.day]||[]).push(r);});
+  const days=[]; for(let d=new Date(MQ.start+'T00:00:00'), end=new Date(MQ.today+'T00:00:00'); d<=end; d.setDate(d.getDate()+1))
+    days.push(`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`);
+  const thru=(MQ.data_through||'').slice(0,10);
+  const cell=v=>v?`<b>${fmt(v)}</b>`:'<span class="sub">0</span>';
+  $('mq-days').innerHTML=`<tr><th>Day</th>${MQ_COLS.map(([,l])=>`<th>${l}</th>`).join('')}</tr>`+
+    days.reverse().map(d=>{
+      const t=mqSum(byDay[d]||[]);
+      const split=!MQ_QR&&(byDay[d]||[]).length>1?(byDay[d]).map(r=>`<span class="mum-line sub">${esc(lab[r.qr])}: ${r.scans} scan${r.scans===1?'':'s'}${r.bookings_confirmed?', '+r.bookings_confirmed+' booked':''}</span>`).join(''):'';
+      const note=d===MQ.a_start?' <span class="pill sec">A-zone deployment starts</span>':d>thru?' <span class="pill pr">not in yet</span>':d===thru?' <span class="pill min">partial</span>':'';
+      return `<tr${d===MQ.a_start?' style="background:var(--n200)"':''}><td style="white-space:nowrap"><b>${esc(mumDay(d))}</b>${note}${split}</td>${MQ_COLS.map(([k])=>`<td>${cell(t[k])}</td>`).join('')}</tr>`;
+    }).join('');
+  $('mq-byqr').innerHTML=`<tr><th>QR</th><th>Branch campaign</th>${MQ_COLS.map(([,l])=>`<th>${l}</th>`).join('')}<th>First / last scan</th></tr>`+
+    MQ.qrs.map(q=>{
+      const rs=MQ.rows.filter(r=>r.qr===q.qr), t=mqSum(rs), sd=rs.filter(r=>r.scans).map(r=>r.day).sort();
+      return `<tr><td><b>${esc(q.label)}</b></td><td class="sub mum-mono">${esc(q.qr)}</td>${MQ_COLS.map(([k])=>`<td>${cell(t[k])}</td>`).join('')}
+        <td class="sub" style="white-space:nowrap">${sd.length?esc(mumDay(sd[0]))+' / '+esc(mumDay(sd[sd.length-1])):'no scans'}</td></tr>`;
+    }).join('')||`<tr><td colspan="${MQ_COLS.length+3}" class="sub">no Mumbai QR activity yet</td></tr>`;
 }
 /* Recent installs (/mumbai/installs): rolling list of installs whose install day (IST)
    is today or yesterday, from the same MUM.rows. Times are 'YYYY-MM-DD HH:MM' IST. */

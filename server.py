@@ -2745,6 +2745,76 @@ def serve_mumbai(force=False):
 
 
 # ----------------------------------------------------------------------------
+# Mumbai offline QRs (/mumbai/qr): flyer and sticker QR funnel per QR per IST day, from
+# the Branch copies in Snowflake. Own cache: Branch is a different source from the
+# bookings, and this page must not slow /mumbai.json.
+# ----------------------------------------------------------------------------
+MUMBAI_QR_START = "2026-11-18"           # first Mumbai sticker scan
+MUMBAI_OFFLINE_A_START = "2026-12-08"    # A-zone flyer + sticker deployment began
+MUMBAI_QR_TTL_S = 30 * 60
+MUMBAI_QR_LABELS = {
+    "flyer_mumbai_nov26": "P2 flyer (23 Nov)",
+    "wiom23offer_sticker_S1_MUM": "Sticker S1",
+    "wiom23offer_flyer_QR3_MUM": "Older flyer QR3",
+}
+_MUM_QR_COLS = ("scans", "app_installs", "reinstalls", "app_opens", "checked",
+                "check_passed", "booking_fee_paid", "bookings_confirmed")
+_mum_qr_cache = {"packed": None, "at": 0.0}
+_mum_qr_lock = threading.Lock()
+
+
+def compute_mumbai_qr():
+    sql = open(os.path.join(BASE_DIR, "sql", "mumbai_qr.sql"), encoding="utf-8").read()
+    raw = metabase_sql(sql.replace("{START_DATE}", MUMBAI_QR_START))
+    rows, latest = [], None
+    for r in raw:
+        r = {k.lower(): v for k, v in r.items()}
+        latest = latest or r.get("latest_click")
+        if not any(r.get(c) for c in _MUM_QR_COLS):
+            continue
+        rows.append({"qr": r["qr"], "day": r["ist_date"],
+                     **{c: int(r.get(c) or 0) for c in _MUM_QR_COLS}})
+    data_through = None
+    if latest:
+        try:
+            ts = datetime.fromisoformat(str(latest).replace("+0000", "+00:00"))
+            data_through = ts.astimezone(IST).isoformat(timespec="minutes")
+        except ValueError:
+            data_through = str(latest)
+    qrs = sorted({r["qr"] for r in rows}, key=lambda q: (q not in MUMBAI_QR_LABELS, q))
+    return {"asof": datetime.now(IST).isoformat(timespec="seconds"),
+            "start": MUMBAI_QR_START, "a_start": MUMBAI_OFFLINE_A_START,
+            "today": datetime.now(IST).date().isoformat(),
+            "data_through": data_through, "ttl_min": MUMBAI_QR_TTL_S // 60,
+            "qrs": [{"qr": q, "label": MUMBAI_QR_LABELS.get(q, q)} for q in qrs],
+            "cols": list(_MUM_QR_COLS), "rows": rows}
+
+
+# CSP rate card (same for every CSP), shown on /tasklist for CSP calls. The PDF lives in
+# the private bucket, not the repo (the repo is public). To replace it, upload the new
+# PDF to RATECARD_OBJECT (upsert) and restart; the bytes are cached for the process.
+RATECARD_OBJECT = "ratecards/csp-rate-card-2026-06-17.pdf"
+_ratecard = {"pdf": None}
+
+
+def ratecard_pdf():
+    if _ratecard["pdf"] is None:
+        _ratecard["pdf"] = storage_download(RATECARD_OBJECT)[0]
+    return _ratecard["pdf"]
+
+
+def serve_mumbai_qr(force=False):
+    with _mum_qr_lock:
+        if force or _mum_qr_cache["packed"] is None or time.time() - _mum_qr_cache["at"] >= MUMBAI_QR_TTL_S:
+            try:
+                _mum_qr_cache["packed"] = _pack(compute_mumbai_qr())
+                _mum_qr_cache["at"] = time.time()
+            except Exception:
+                traceback.print_exc()
+        return _mum_qr_cache["packed"] or _pack({"error": "QR data unavailable"})
+
+
+# ----------------------------------------------------------------------------
 # Mumbai -> Slack: every hour, rebuild /mumbai and post what changed since the last
 # post — new bookings, re-bookings, and bookings that moved to another CSP — with
 # the lead's current stage. Posts as the user (SLACK_USER_TOKEN) because the target
@@ -2921,30 +2991,44 @@ def tasklist_csps():
     return sorted(rows, key=lambda r: r["name"].lower())
 
 
-def tasklist_tasks(csp_id):
+TASKLIST_TTL_S = 10 * 60
+_tasklist_cache = {}      # csp_id -> (built_at, result); filled only by on-demand pulls
+
+
+def tasklist_tasks(csp_id, force=False):
     allowed = {r["csp_id"]: r for r in tasklist_csps()}
     if csp_id not in allowed:     # also what keeps the id safe to put in the SQL
         raise ValueError("unknown CSP")
+    hit = _tasklist_cache.get(csp_id)
+    if hit and not force and time.time() - hit[0] < TASKLIST_TTL_S:
+        return hit[1]
 
-    def run(name):
+    # The three CSP-scoped reads go to Snowflake as ONE statement. Each runs in ~1s, but
+    # METABASE_WH (X-Small, shared company-wide) often queues queries for 10s-4min under
+    # overload; three parallel queries meant waiting on the unluckiest of three queues.
+    # Each part's rows travel as a JSON object tagged with the part name.
+    def part(tag, name):
         sql = open(os.path.join(BASE_DIR, "sql", name), encoding="utf-8").read()
-        return metabase_sql(sql.replace("{CSP_ID}", csp_id))
-
-    # Three small CSP-scoped reads, in parallel so a pull takes as long as the slowest.
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        f_prof, f_rows, f_met = (ex.submit(run, n) for n in
-                                 ("csp_profile.sql", "csp_tasks.sql", "csp_metrics.sql"))
-        prof = (f_prof.result() or [{}])[0]
-        rows = f_rows.result()
-        metrics = f_met.result()
+        return (f"select '{tag}' as part, object_construct_keep_null(*) as j from (\n"
+                f"{sql.replace('{CSP_ID}', csp_id).strip()}\n)")
+    sql = "\nunion all\n".join(part(t, n) for t, n in (
+        ("profile", "csp_profile.sql"), ("task", "csp_tasks.sql"), ("metric", "csp_metrics.sql")))
+    got = {"profile": [], "task": [], "metric": []}
+    for r in metabase_sql(sql):
+        j = json.loads(r["j"]) if isinstance(r["j"], str) else r["j"]
+        got[r["part"]].append({k.lower(): v for k, v in j.items()})
+    prof = (got["profile"] or [{}])[0]
+    rows = sorted(got["task"], key=lambda r: r.get("created_ist") or "")
+    metrics = sorted(got["metric"], key=lambda r: r.get("day") or "")
     synced = max((r["synced_ist"] for r in rows if r.get("synced_ist")), default=None)
     keep = ("kind", "type_label", "state", "task_id", "ref_id", "customer_name", "device_id",
             "place", "assignee", "detail", "created_ist", "deadline_ist", "updated_ist")
     csp = dict(allowed[csp_id], status=prof.get("status") or "NOT FOUND",
                exiting=bool(prof.get("exit_state")))
-    return {"asof": datetime.now(IST).isoformat(timespec="seconds"), "synced": synced,
-            "csp": csp, "rows": [{k: r.get(k) for k in keep} for r in rows], "metrics": metrics}
+    out = {"asof": datetime.now(IST).isoformat(timespec="seconds"), "synced": synced,
+           "csp": csp, "rows": [{k: r.get(k) for k in keep} for r in rows], "metrics": metrics}
+    _tasklist_cache[csp_id] = (time.time(), out)
+    return out
 
 
 def _mum_notifier():
@@ -3183,15 +3267,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         try:
-            nxt = path if path in ("/mumbai", "/mumbai/zones", "/mumbai/focus", "/mumbai/installs", "/tasklist") else "/"
+            nxt = path if path in ("/mumbai", "/mumbai/zones", "/mumbai/focus", "/mumbai/installs", "/mumbai/qr", "/tasklist") else "/"
             if path == "/login":
                 return self._send(200, _login_html("", nxt).encode(), "text/html; charset=utf-8")
             if not self._authed():
                 if (path.startswith("/api") or path.startswith("/tasklist/")
-                        or path in ("/data", "/data/heavy", "/refresh", "/settlement", "/mumbai.json")):
+                        or path in ("/data", "/data/heavy", "/refresh", "/settlement", "/mumbai.json", "/mumbai/qr.json")):
                     return self._send(401, b'{"error":"auth required"}', "application/json")
                 return self._send(200, _login_html("", nxt).encode(), "text/html; charset=utf-8")
-            if path in ("/", "/mumbai", "/mumbai/zones", "/mumbai/focus", "/mumbai/installs"):
+            if path in ("/", "/mumbai", "/mumbai/zones", "/mumbai/focus", "/mumbai/installs", "/mumbai/qr"):
                 # /mumbai is the standalone Mumbai-restart page (and /mumbai/focus its
                 # focus-zones page): same file, the script reads location.pathname and
                 # hides everything but that initiative.
@@ -3200,12 +3284,16 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/tasklist":
                 html = open(os.path.join(BASE_DIR, "tasklist.html"), "rb").read()
                 self._send(200, html, "text/html; charset=utf-8")
+            elif path == "/tasklist/ratecard.pdf":
+                self._send(200, ratecard_pdf(), "application/pdf",
+                           extra={"Content-Disposition": 'inline; filename="wiom-csp-rate-card.pdf"'},
+                           cache="private, max-age=3600")
             elif path == "/tasklist/csps.json":
                 self._send(200, json.dumps({"csps": tasklist_csps()}).encode(), "application/json")
             elif path == "/tasklist/tasks.json":
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 try:
-                    out = tasklist_tasks(qs.get("csp", [""])[0])
+                    out = tasklist_tasks(qs.get("csp", [""])[0], force=qs.get("force", ["0"])[0] == "1")
                 except ValueError as e:
                     return self._send(400, json.dumps({"error": str(e)}).encode(), "application/json")
                 self._send(200, json.dumps(out).encode(), "application/json")
@@ -3228,6 +3316,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/mumbai.json":
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 raw, gz = serve_mumbai(force=qs.get("force", ["0"])[0] == "1")
+                self._send(200, raw, "application/json", gz=gz)
+            elif path == "/mumbai/qr.json":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                raw, gz = serve_mumbai_qr(force=qs.get("force", ["0"])[0] == "1")
                 self._send(200, raw, "application/json", gz=gz)
             elif path == "/refresh":
                 refresh(force=True)
@@ -3260,7 +3352,7 @@ class Handler(BaseHTTPRequestHandler):
                 email = (form.get("email") or [""])[0].strip().lower()
                 pw = (form.get("password") or [""])[0]
                 nxt = (form.get("next") or ["/"])[0]
-                nxt = nxt if nxt in ("/", "/mumbai", "/mumbai/zones", "/mumbai/focus", "/mumbai/installs", "/tasklist") else "/"     # never an open redirect
+                nxt = nxt if nxt in ("/", "/mumbai", "/mumbai/zones", "/mumbai/focus", "/mumbai/installs", "/mumbai/qr", "/tasklist") else "/"     # never an open redirect
                 if not EMAIL_RE.match(email):
                     err = '<div class="err">Use your @wiom.in email.</div>'
                 elif GATE_PASSWORD and hmac.compare_digest(pw, GATE_PASSWORD):
