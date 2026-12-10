@@ -3073,7 +3073,7 @@ def _mum_notifier():
 #          (replace / add / remove / final), applied exactly as written; no model is involved.
 # Off unless MUMBAI_AGENT=1, and only between MUMBAI_AGENT_FROM and MUMBAI_AGENT_UNTIL.
 # The CSP -> PSL tagging and the Slack user IDs are not in this file (the repo is public):
-# the tagging is a private storage object, the IDs are in MUMBAI_AGENT_PEOPLE.
+# the tagging is a private storage object, the IDs are in MUMBAI_AGENT_PEOPLE and MUMBAI_NISHIT_DM.
 # State is saved in storage after every send, so a restart never sends a message twice.
 # ----------------------------------------------------------------------------
 MUMBAI_AGENT_FROM = os.environ.get("MUMBAI_AGENT_FROM", "2026-12-11")
@@ -3091,7 +3091,7 @@ MUMBAI_PSL_FALLBACK = "Sandeep"   # bookings at untagged CSPs, or with no CSP ye
 _MUM_OPEN_STAGES = ("no_csp", "received", "slot_proposed", "slot_confirmed", "tech_assigned")
 _MUM_APPROVE = {"send", "send it", "ok", "okay", "yes", "approve", "approved", "go", "lgtm",
                 "looks good", "good to go", ":+1:", ":thumbsup:"}
-_MUM_EDIT_HELP = ("Reply in this thread:\n"
+_MUM_EDIT_HELP = ("Reply in this thread (or in the channel):\n"
                   "• *send* to approve it as it is\n"
                   "• *replace:* old text => new text\n"
                   "• *add:* a new line, put at the end\n"
@@ -3327,7 +3327,7 @@ def mumbai_agent_tick(now=None):
     if not (MUMBAI_AGENT_FROM <= today <= MUMBAI_AGENT_UNTIL) or hm < MUMBAI_AGENT_SEND_AT:
         return
     tok = _require("SLACK_BOT_TOKEN")
-    people = json.loads(_require("MUMBAI_AGENT_PEOPLE"))   # {"owner": "U..", "Sandeep": "U..", "Prashant": "U..", "Nishit": "U.."}
+    people = json.loads(_require("MUMBAI_AGENT_PEOPLE"))   # {"owner": "U..", "Sandeep": "U..", "Prashant": "U.."}
     owner = people["owner"]
     channel = _require("MUMBAI_DRAFT_CHANNEL")
     st = _mum_agent_state()
@@ -3357,8 +3357,13 @@ def mumbai_agent_tick(now=None):
     if dr.get("sent") or dr.get("closed"):
         return
     say = lambda msg: _slack_call(tok, "chat.postMessage", {"channel": channel, "thread_ts": dr["ts"], "text": msg})
+    # Replies count in the draft's thread or straight in the channel (the channel holds only
+    # these drafts, and on a phone a reply easily lands outside the thread).
     replies = _slack_get(tok, "conversations.replies", {"channel": channel, "ts": dr["ts"], "limit": 200})
-    for m in sorted(replies.get("messages") or [], key=lambda m: float(m["ts"])):
+    posts = _slack_get(tok, "conversations.history", {"channel": channel, "oldest": dr["ts"], "limit": 200})
+    msgs = {m["ts"]: m for m in (replies.get("messages") or []) + [
+        m for m in posts.get("messages") or [] if not m.get("thread_ts") and not m.get("subtype")]}
+    for m in sorted(msgs.values(), key=lambda m: float(m["ts"])):
         if m.get("user") != owner or float(m["ts"]) <= float(dr["seen"]):
             continue
         dr["seen"] = m["ts"]
@@ -3376,7 +3381,9 @@ def mumbai_agent_tick(now=None):
         _mum_agent_save(st)
 
     if dr["approved"] and hm >= MUMBAI_NISHIT_AT:
-        _mum_dm(tok, people["Nishit"], dr["text"])
+        # Posted as the owner (user token) into the owner's own DM with Nishit.
+        _slack_call(_require("SLACK_USER_TOKEN"), "chat.postMessage",
+                    {"channel": _require("MUMBAI_NISHIT_DM"), "text": dr["text"], "unfurl_links": False})
         dr["sent"] = now.isoformat(timespec="minutes")
         say(f":white_check_mark: Sent to Nishit at {hm}.")
     elif dr["approved"] and not dr.get("told"):
