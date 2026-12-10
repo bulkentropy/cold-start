@@ -3229,7 +3229,9 @@ def _mum_reportee_message(name, data, calls, qr, psl, now):
     if qt:
         t += "\n• QR scans since 8 Dec: " + ", ".join(f"{lbl} {v['scans']}" for lbl, v in qt)
     t += f"\n\n_Your calls yesterday: {len(ycalls)}. Full queue: <{MUMBAI_PAGE_URL}|/mumbai>._"
-    return t
+    summary = (f"{len(tech)} tech assigned, {len(waiting)} waiting for a tech, "
+               f"{len(due)} callbacks due, {len(lost)} lost by the CSP")
+    return t, summary
 
 
 def _mum_nishit_draft(data, qr, now):
@@ -3342,8 +3344,12 @@ def mumbai_agent_tick(now=None):
         calls, psl = cs_list("mumbai_calls"), _mum_psl_map()
         for name in MUMBAI_REPORTEES:
             if name not in sent:
-                sent[name] = _mum_dm(tok, people[name], _mum_reportee_message(name, data, calls, qr, psl, now))
+                text, summary = _mum_reportee_message(name, data, calls, qr, psl, now)
+                sent[name] = _mum_dm(tok, people[name], text)
                 _mum_agent_save(st)
+                # Proof for the owner, who cannot see the bot's DMs to others.
+                _slack_call(tok, "chat.postMessage", {"channel": channel, "text":
+                            f":outbox_tray: {datetime.now(IST):%H:%M} follow-up list sent to {name}: {summary}."})
 
     if "draft" not in day:
         text = _mum_nishit_draft(data, qr, now)
