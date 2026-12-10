@@ -3234,7 +3234,7 @@ def _mum_reportee_message(name, data, calls, qr, psl, now):
     return t, summary
 
 
-def _mum_nishit_draft(data, qr, now):
+def _mum_nishit_draft(data, qr, now, note=None):
     yday = now.date() - timedelta(days=1)
     yd = yday.isoformat()
     rows = data["rows"]
@@ -3272,6 +3272,8 @@ def _mum_nishit_draft(data, qr, now):
               f"• Bookings: {cnt('booked_on', after)} vs {cnt('booked_on', before)}\n"
               f"• Installs: {cnt('installed_at', after)} vs {cnt('installed_at', before)}\n")
 
+    if note:    # a one-off note the owner left for this day's update (agent state, "nishit_note")
+        t += f"\n{note}\n"
     t += "\n_Field progress (stickers and flyers by zone) comes from Sandeep each evening._"
     return t
 
@@ -3352,7 +3354,7 @@ def mumbai_agent_tick(now=None):
                             f":outbox_tray: {datetime.now(IST):%H:%M} follow-up list sent to {name}: {summary}."})
 
     if "draft" not in day:
-        text = _mum_nishit_draft(data, qr, now)
+        text = _mum_nishit_draft(data, qr, now, day.get("nishit_note"))
         head = (f"<@{owner}> Draft of today's update for Nishit. It goes to Nishit at "
                 f"{MUMBAI_NISHIT_AT} once you approve it.\n{_MUM_EDIT_HELP}\n\n———\n")
         ts = _slack_call(tok, "chat.postMessage", {"channel": channel, "text": head + text})["ts"]
