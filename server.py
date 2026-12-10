@@ -2239,6 +2239,19 @@ def _mum_load_csps():
     return _mum_csps
 
 
+def _mum_with_psl(csps):
+    """/mumbai shows each CSP's PSL (Sandeep / Prashant, from the Unblocking CSP tagging in
+    MUMBAI_PSL_OBJECT) where it used to show the AM. Untagged CSPs show none. Copies, so the
+    cached CSP list (also used by /tasklist) keeps its AM."""
+    try:
+        psl = _mum_psl_map()
+    except Exception:
+        traceback.print_exc()
+        psl = {}
+    return {cid: dict(c, am=_mum_psl_for(c.get("csp_name"), psl, fallback=""))
+            for cid, c in csps.items()}
+
+
 _MUM_ALIGN_LABEL = {"A_audit_consent": "Audit + consent", "B_audit_only": "Audit only",
                     "C_not_audited": "Not audited", "D_not_in_active_list": "Not in active CSP list"}
 
@@ -2387,7 +2400,7 @@ def compute_mumbai():
     sql = open(os.path.join(BASE_DIR, "sql", "mumbai_bookings.sql"), encoding="utf-8").read()
     raw = metabase_sql(sql.replace("{START_DATE}", MUMBAI_START))
     align_changed, align_err = _mum_refresh_alignment()
-    csps = _mum_load_csps()
+    csps = _mum_with_psl(_mum_load_csps())
     now = datetime.now(IST).replace(tzinfo=None)
     today = now.date().isoformat()
     rows = []
@@ -3050,6 +3063,365 @@ def _mum_notifier():
                        f"Nothing was posted this hour; the changes will be retried at the next run.")
 
 
+# ----------------------------------------------------------------------------
+# Mumbai leave agent: while the owner is on leave, every morning
+#   10:00  DM Sandeep and Prashant their follow-ups (bookings at their tagged CSPs that are
+#          still open, callbacks due, CSP losses of the last 3 days) and the offline task;
+#   10:00  post a draft of Nishit's update in the owner's private draft channel. The owner
+#          replies in the thread: "send", edit commands, or "final:" + the exact text. Approved text goes to Nishit at 11:00, or on approval
+#          if that is later. Nothing goes to Nishit without approval. Edits are short commands
+#          (replace / add / remove / final), applied exactly as written; no model is involved.
+# Off unless MUMBAI_AGENT=1, and only between MUMBAI_AGENT_FROM and MUMBAI_AGENT_UNTIL.
+# The CSP -> PSL tagging and the Slack user IDs are not in this file (the repo is public):
+# the tagging is a private storage object, the IDs are in MUMBAI_AGENT_PEOPLE.
+# State is saved in storage after every send, so a restart never sends a message twice.
+# ----------------------------------------------------------------------------
+MUMBAI_AGENT_FROM = os.environ.get("MUMBAI_AGENT_FROM", "2026-12-11")
+MUMBAI_AGENT_UNTIL = os.environ.get("MUMBAI_AGENT_UNTIL", "2026-12-21")
+MUMBAI_AGENT_STATE = "mumbai/agent_state.json"
+MUMBAI_PSL_OBJECT = "mumbai/psl_tagging.json"   # {"CSP name": "Sandeep" | "Prashant"}
+MUMBAI_AGENT_SEND_AT = "10:00"
+MUMBAI_NISHIT_AT = "11:00"
+MUMBAI_DRAFT_CUTOFF = "20:00"
+MUMBAI_OFFLINE_FIELD_END = "2026-12-12"   # plan B: 10 people x 5 days from 8 Dec
+MUMBAI_OFFLINE_CIRCLES = {"C1+C8-1", "C1+C8-2", "C2-1", "C2-2", "C2-3", "C3-1",
+                          "S2", "C5-1", "C5-2", "C6-1", "C6-2", "C6-3"}
+MUMBAI_REPORTEES = ("Sandeep", "Prashant")
+MUMBAI_PSL_FALLBACK = "Sandeep"   # bookings at untagged CSPs, or with no CSP yet
+_MUM_OPEN_STAGES = ("no_csp", "received", "slot_proposed", "slot_confirmed", "tech_assigned")
+_MUM_APPROVE = {"send", "send it", "ok", "okay", "yes", "approve", "approved", "go", "lgtm",
+                "looks good", "good to go", ":+1:", ":thumbsup:"}
+_MUM_EDIT_HELP = ("Reply in this thread:\n"
+                  "• *send* to approve it as it is\n"
+                  "• *replace:* old text => new text\n"
+                  "• *add:* a new line, put at the end\n"
+                  "• *remove:* text (removes every line that contains it)\n"
+                  "• *final:* followed by the exact message, which is then approved\n"
+                  "Put several edits in one reply, one per line.")
+_mum_agent_alerted = {"at": 0.0}
+
+
+def _slack_get(token, method, params):
+    q = urllib.parse.urlencode(params)
+    req = urllib.request.Request(f"https://slack.com/api/{method}?{q}",
+                                 headers={"Authorization": "Bearer " + token})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        out = json.loads(resp.read())
+    if not out.get("ok"):
+        raise RuntimeError(f"Slack {method} failed: {out.get('error')}")
+    return out
+
+
+def _mum_csp_key(name):
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def _mum_psl_map():
+    raw = json.loads(storage_download(MUMBAI_PSL_OBJECT)[0])
+    return {_mum_csp_key(k): v for k, v in raw.items() if _mum_csp_key(k)}
+
+
+def _mum_psl_for(csp_name, psl, fallback=MUMBAI_PSL_FALLBACK):
+    """The CSV writes some names shorter than the app does ('Flexinet' vs 'Flexinet
+    Broadband'), so a long-enough prefix match counts too."""
+    k = _mum_csp_key(csp_name)
+    if k in psl:
+        return psl[k]
+    for kk, who in psl.items():
+        if k and len(min(k, kk, key=len)) >= 6 and (k.startswith(kk) or kk.startswith(k)):
+            return who
+    return fallback
+
+
+def _mum_day(s):
+    try:
+        return datetime.fromisoformat(str(s)[:10]).strftime("%d %b")
+    except ValueError:
+        return str(s or "?")
+
+
+def _mum_booking_line(r, today):
+    place = (r.get("locality") or r.get("zone") or "").split(",")[0].strip()
+    line = f"• `{r.get('booking_id') or '?'}` {r.get('csp_name') or 'No CSP yet'} · {place} · booked {_mum_day(r.get('booked_on'))}"
+    if r["stage"] == "tech_assigned":
+        line += f" · tech assigned {_mum_day(r.get('tech_assigned_at'))}"
+    pref = (r.get("pref_install") or "")[:10]
+    if pref:
+        line += f" · install wanted {_mum_day(pref)}"
+        if pref < today and r["stage"] in _MUM_OPEN_STAGES:
+            line += " :warning: date passed"
+    return line
+
+
+def _mum_capped(lines, cap=15):
+    if len(lines) <= cap:
+        return lines
+    return lines[:cap] + [f"   _…and {len(lines) - cap} more on the dashboard_"]
+
+
+def _mum_qr_totals(qr):
+    tot = {}
+    for r in qr.get("rows") or []:
+        t = tot.setdefault(r["qr"], {c: 0 for c in _MUM_QR_COLS})
+        for c in _MUM_QR_COLS:
+            t[c] += r.get(c) or 0
+    labels = {q["qr"]: q["label"] for q in qr.get("qrs") or []}
+    return [(labels.get(q, q), t) for q, t in tot.items()]
+
+
+def _mum_reportee_message(name, data, calls, qr, psl, now):
+    today = now.date().isoformat()
+    yday = (now.date() - timedelta(days=1)).isoformat()
+    since = (now.date() - timedelta(days=3)).isoformat()
+    other = [p for p in MUMBAI_REPORTEES if p != name][0]
+    rows = data["rows"]
+    mine = [r for r in rows if _mum_psl_for(r.get("csp_name"), psl) == name]
+    by_key = {r["key"]: r for r in rows}
+
+    tech = sorted((r for r in mine if r["stage"] == "tech_assigned"),
+                  key=lambda r: r.get("pref_install") or "")
+    waiting = sorted((r for r in mine if r["stage"] in _MUM_OPEN_STAGES and r["stage"] != "tech_assigned"),
+                     key=lambda r: r.get("booked_at") or "")
+    lost = sorted((r for r in mine if r["stage"].startswith("stuck_")
+                   and (r.get("last_moved") or "")[:10] >= since),
+                  key=lambda r: r.get("last_moved") or "", reverse=True)
+
+    # Callbacks this person promised: the latest call per booking, due today or earlier,
+    # on a booking that is still open.
+    latest = {}
+    for c in calls or []:
+        k = c.get("booking_key")
+        if k and (k not in latest or (c.get("called_at") or "") > (latest[k].get("called_at") or "")):
+            latest[k] = c
+    week = (now.date() - timedelta(days=7)).isoformat()
+    due, older = [], 0
+    for k, c in latest.items():
+        r = by_key.get(k)
+        fu = (c.get("follow_up_on") or "")[:10]
+        if (fu and fu <= today and name.lower() in (c.get("called_by") or "").lower()
+                and r and r["stage"] in _MUM_OPEN_STAGES + ("stuck_timeout", "stuck_declined", "stuck_failed")):
+            if fu < week:
+                older += 1
+                continue
+            due.append(f"• `{r.get('booking_id')}` {r.get('csp_name') or 'No CSP yet'} · due {_mum_day(fu)}"
+                       f" · last outcome: {c.get('outcome') or '?'}"
+                       + (f" · next: {c['next_step'][:60]}" if c.get("next_step") else ""))
+    ycalls = [c for c in calls or [] if (c.get("called_at") or "")[:10] == yday
+              and name.lower() in (c.get("called_by") or "").lower()]
+
+    t = f":clipboard: *Mumbai follow-ups for {now:%a %d %b}*, {name}\n"
+    t += "_Bookings at the CSPs tagged to you in the Unblocking CSP sheet._\n\n"
+    t += f"*1. Tech assigned, not installed yet ({len(tech)})*. Confirm the visit happens today.\n"
+    t += "\n".join(_mum_capped([_mum_booking_line(r, today) for r in tech])) or "• None"
+    t += f"\n\n*2. Waiting for the CSP to assign a tech ({len(waiting)})*\n"
+    t += "\n".join(_mum_capped([_mum_booking_line(r, today) for r in waiting])) or "• None"
+    t += f"\n\n*3. Your callbacks due in the last 7 days ({len(due)})*\n"
+    t += "\n".join(_mum_capped(due)) or "• None"
+    if older:
+        t += f"\n   _Plus {older} callbacks more than 7 days overdue: close or reschedule them on the dashboard._"
+    t += f"\n\n*4. Lost by the CSP in the last 3 days ({len(lost)})*. Call the CSP and try to recover.\n"
+    t += "\n".join(_mum_capped([_mum_booking_line(r, today) + f" · {_MUM_STAGE_TEXT.get(r['stage'], r['stage'])}"
+                                for r in lost])) or "• None"
+    t += f"\n\n*5. Offline deployment*\n• Collate today's progress with {other}: stickers and flyers done by zone and circle."
+    t += ("\n• Send it to Nishit as a DM by end of day." if name == "Sandeep"
+          else "\n• Give your zones' numbers to Sandeep by end of day. Sandeep sends the combined update to Nishit.")
+    qt = _mum_qr_totals(qr)
+    if qt:
+        t += "\n• QR scans since 8 Dec: " + ", ".join(f"{lbl} {v['scans']}" for lbl, v in qt)
+    t += f"\n\n_Your calls yesterday: {len(ycalls)}. Full queue: <{MUMBAI_PAGE_URL}|/mumbai>._"
+    return t
+
+
+def _mum_nishit_draft(data, qr, now):
+    yday = now.date() - timedelta(days=1)
+    yd = yday.isoformat()
+    rows = data["rows"]
+    booked = [r for r in rows if r.get("booked_on") == yd]
+    src = {}
+    for r in booked:
+        src[r.get("source_group")] = src.get(r.get("source_group"), 0) + 1
+    installs = next((d.get("installs_on", 0) for d in data.get("daily") or [] if d.get("day") == yd), 0)
+
+    t = f"*Mumbai restart: update for {yday:%a %d %b}*\n\n"
+    t += (f"*Bookings:* {len(booked)} (paid {src.get('paid', 0)}, organic {src.get('organic', 0)}, "
+          f"call centre {src.get('cc', 0)})\n")
+    t += f"*Installs done:* {installs}\n"
+
+    qt = _mum_qr_totals(qr)
+    t += f"\n*Offline QR funnel, 8 Dec to {yday:%d %b}*\n"
+    if qt:
+        for lbl, v in qt:
+            t += (f"• {lbl}: {v['scans']} scans → {v['app_installs']} app installs → "
+                  f"{v['checked']} serviceability checks ({v['check_passed']} passed) → "
+                  f"{v['booking_fee_paid']} booking fee paid → {v['bookings_confirmed']} bookings\n")
+    else:
+        t += "• No scans yet\n"
+
+    if yd > MUMBAI_OFFLINE_FIELD_END:
+        start = date.fromisoformat(MUMBAI_OFFLINE_A_START)
+        n = min((yday - start).days + 1, 14)   # the plan data starts 24 Nov: 14 days before 8 Dec
+        after = (start.isoformat(), (start + timedelta(days=n - 1)).isoformat())
+        before = ((start - timedelta(days=n)).isoformat(), (start - timedelta(days=1)).isoformat())
+        keys = {b["key"] for b in (data.get("plan") or {}).get("bookings") or []
+                if b.get("circle") in MUMBAI_OFFLINE_CIRCLES}
+        zr = [r for r in rows if r["key"] in keys]
+        cnt = lambda f, w: sum(1 for r in zr if w[0] <= (r.get(f) or "")[:10] <= w[1])
+        t += (f"\n*Offline zones (C1, C2, C3, C5, C6), {n} days from 8 Dec vs the {n} days before*\n"
+              f"• Bookings: {cnt('booked_on', after)} vs {cnt('booked_on', before)}\n"
+              f"• Installs: {cnt('installed_at', after)} vs {cnt('installed_at', before)}\n")
+
+    t += "\n_Field progress (stickers and flyers by zone) comes from Sandeep each evening._"
+    return t
+
+
+def _mum_apply_edits(draft, reply):
+    """Apply the owner's edit commands (one per line) to the draft, exactly as written.
+    Returns (new text, problems). Lines that are not a command are reported, not guessed at."""
+    text, problems = draft, []
+    for line in reply.splitlines():
+        cmd, _, arg = line.strip().partition(":")
+        cmd, arg = cmd.strip().lower().strip("*_"), arg.strip()
+        if not line.strip():
+            continue
+        if cmd == "replace" and "=>" in arg:
+            old, new = (s.strip() for s in arg.split("=>", 1))
+            if old and old in text:
+                text = text.replace(old, new)
+            else:
+                problems.append(f"not found in the draft: {old}")
+        elif cmd == "add" and arg:
+            text = text.rstrip("\n") + "\n" + arg
+        elif cmd == "remove" and arg:
+            kept = [ln for ln in text.splitlines() if arg not in ln]
+            if len(kept) == len(text.splitlines()):
+                problems.append(f"no line contains: {arg}")
+            text = "\n".join(kept)
+        else:
+            problems.append(f"not a command: {line.strip()[:80]}")
+    return text, problems
+
+
+def _mum_agent_state():
+    try:
+        return json.loads(storage_download(MUMBAI_AGENT_STATE)[0])
+    except urllib.error.HTTPError as e:
+        if e.code not in (400, 404):
+            raise
+        return {}
+
+
+def _mum_agent_save(st):
+    for d in sorted(st)[:-14]:     # keep two weeks
+        del st[d]
+    storage_upload(MUMBAI_AGENT_STATE, json.dumps(st).encode(), "application/json", upsert=True)
+
+
+def _mum_dm(token, user_id, text):
+    ch = _slack_call(token, "conversations.open", {"users": user_id})["channel"]["id"]
+    return _slack_call(token, "chat.postMessage", {"channel": ch, "text": text, "unfurl_links": False})["ts"]
+
+
+def mumbai_agent_tick(now=None):
+    now = now or datetime.now(IST)
+    today, hm = now.date().isoformat(), now.strftime("%H:%M")
+    if not (MUMBAI_AGENT_FROM <= today <= MUMBAI_AGENT_UNTIL) or hm < MUMBAI_AGENT_SEND_AT:
+        return
+    tok = _require("SLACK_BOT_TOKEN")
+    people = json.loads(_require("MUMBAI_AGENT_PEOPLE"))   # {"owner": "U..", "Sandeep": "U..", "Prashant": "U..", "Nishit": "U.."}
+    owner = people["owner"]
+    channel = _require("MUMBAI_DRAFT_CHANNEL")
+    st = _mum_agent_state()
+    day = st.setdefault(today, {})
+    sent = day.setdefault("reportees", {})
+
+    data = qr = None
+    if len(sent) < len(MUMBAI_REPORTEES) or "draft" not in day:
+        data, qr = compute_mumbai(), compute_mumbai_qr()
+
+    if len(sent) < len(MUMBAI_REPORTEES):
+        calls, psl = cs_list("mumbai_calls"), _mum_psl_map()
+        for name in MUMBAI_REPORTEES:
+            if name not in sent:
+                sent[name] = _mum_dm(tok, people[name], _mum_reportee_message(name, data, calls, qr, psl, now))
+                _mum_agent_save(st)
+
+    if "draft" not in day:
+        text = _mum_nishit_draft(data, qr, now)
+        head = (f"<@{owner}> Draft of today's update for Nishit. It goes to Nishit at "
+                f"{MUMBAI_NISHIT_AT} once you approve it.\n{_MUM_EDIT_HELP}\n\n———\n")
+        ts = _slack_call(tok, "chat.postMessage", {"channel": channel, "text": head + text})["ts"]
+        day["draft"] = {"ts": ts, "text": text, "seen": ts, "approved": False}
+        _mum_agent_save(st)
+
+    dr = day["draft"]
+    if dr.get("sent") or dr.get("closed"):
+        return
+    say = lambda msg: _slack_call(tok, "chat.postMessage", {"channel": channel, "thread_ts": dr["ts"], "text": msg})
+    replies = _slack_get(tok, "conversations.replies", {"channel": channel, "ts": dr["ts"], "limit": 200})
+    for m in sorted(replies.get("messages") or [], key=lambda m: float(m["ts"])):
+        if m.get("user") != owner or float(m["ts"]) <= float(dr["seen"]):
+            continue
+        dr["seen"] = m["ts"]
+        # Slack escapes &, < and > in message text.
+        reply = (m.get("text") or "").strip().replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+        if reply.lower().startswith("final:"):
+            dr.update(text=reply[6:].strip(), approved=True, told=False)
+        elif reply.lower().strip(" .!") in _MUM_APPROVE:
+            dr.update(approved=True, told=False)
+        else:
+            new, problems = _mum_apply_edits(dr["text"], reply)
+            dr.update(text=new, approved=False)
+            note = ("\n\n:warning: Not applied:\n" + "\n".join("• " + p for p in problems)) if problems else ""
+            say(f"Revised draft:\n\n{new}{note}\n\nReply *send* to approve, or send more edits.")
+        _mum_agent_save(st)
+
+    if dr["approved"] and hm >= MUMBAI_NISHIT_AT:
+        _mum_dm(tok, people["Nishit"], dr["text"])
+        dr["sent"] = now.isoformat(timespec="minutes")
+        say(f":white_check_mark: Sent to Nishit at {hm}.")
+    elif dr["approved"] and not dr.get("told"):
+        dr["told"] = True
+        say(f"Approved. It goes to Nishit at {MUMBAI_NISHIT_AT}.")
+    elif not dr["approved"] and hm >= MUMBAI_DRAFT_CUTOFF:
+        dr["closed"] = True
+        say(f"Not sent today: no approval by {MUMBAI_DRAFT_CUTOFF}.")
+    elif not dr["approved"] and hm >= MUMBAI_NISHIT_AT and not dr.get("nudged"):
+        dr["nudged"] = True
+        say(f"<@{owner}> It is {MUMBAI_NISHIT_AT} and this is not approved yet, so it has not gone to Nishit.")
+    _mum_agent_save(st)
+
+
+def _mum_agent_alert(e):
+    """At most one alert every 2 hours, to the owner and to Sandeep (the fallback)."""
+    if time.time() - _mum_agent_alerted["at"] < 2 * 3600:
+        return
+    _mum_agent_alerted["at"] = time.time()
+    text = (f":red_circle: *Mumbai daily-update agent failed* at {datetime.now(IST):%d %b %H:%M} IST\n"
+            f"*{type(e).__name__}:* {str(e)[:300]}\n"
+            f"If this morning's follow-up list did not arrive, work from the <{MUMBAI_PAGE_URL}|/mumbai> queue. "
+            f"The agent tries again every 5 minutes.")
+    people = json.loads(os.environ.get("MUMBAI_AGENT_PEOPLE") or "{}")
+    for who in ("owner", "Sandeep"):
+        try:
+            if people.get(who):
+                _mum_dm(_require("SLACK_BOT_TOKEN"), people[who], text)
+        except Exception as e2:
+            print(f"mumbai agent: alert to {who} not delivered:", type(e2).__name__, e2)
+
+
+def _mum_agent_loop():
+    """Every 5 minutes, 09:00-21:00 IST."""
+    while True:
+        time.sleep(300 - time.time() % 300 + 5)
+        if not 9 <= datetime.now(IST).hour < 21:
+            continue
+        try:
+            mumbai_agent_tick()
+        except Exception as e:
+            traceback.print_exc()
+            _mum_agent_alert(e)
+
+
 def refresh(force=False):
     with _lock:
         if (not force and _cache["payload"]
@@ -3426,4 +3798,6 @@ if __name__ == "__main__":
     threading.Thread(target=_warmer, daemon=True).start()
     if os.environ.get("MUMBAI_SLACK_NOTIFY") == "1":
         threading.Thread(target=_mum_notifier, daemon=True).start()
+    if os.environ.get("MUMBAI_AGENT") == "1":
+        threading.Thread(target=_mum_agent_loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

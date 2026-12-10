@@ -3651,7 +3651,7 @@ async function mumSaveCall(key){
 async function renderMumCsps(P){
   P=P||mumPeriod();
   const logs=await hub('mumbai_calls');
-  $('mum-csp-table').innerHTML=`<tr><th>CSP</th><th>Alignment</th><th>AM · region</th><th>Open</th><th>Lost</th><th>Installed</th><th>Cancelled</th><th>Oldest open</th><th>Last call on their bookings</th></tr>`+
+  $('mum-csp-table').innerHTML=`<tr><th>CSP</th><th>Alignment</th><th>PSL · region</th><th>Open</th><th>Lost</th><th>Installed</th><th>Cancelled</th><th>Oldest open</th><th>Last call on their bookings</th></tr>`+
     P.csps.map(c=>{
       const l=logs.find(x=>x.csp_id===c.csp_id);
       return `<tr><td class="tt2"><span class="mum-line">${esc(c.csp_name||c.csp_id)}</span>${c.csp_poc&&c.csp_poc.toLowerCase()!==(c.csp_name||'').toLowerCase()?`<span class="mum-line sub">${esc(c.csp_poc)}</span>`:''}${c.csp_mobile?`<span class="mum-line mum-mono">${esc(c.csp_mobile)}</span>`:''}</td>
